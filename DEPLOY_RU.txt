@@ -1,0 +1,25 @@
+TwChat сервер (чтобы чат работал у всех в разных странах)
+
+ВАЖНО:
+- localhost работает ТОЛЬКО на вашем ПК. Другие люди его не увидят.
+- Чтобы писать из разных городов/стран без скачиваний, сервер должен быть в интернете (HTTPS).
+
+Самый простой вариант (Render, бесплатно для старта):
+1) Зарегистрируйтесь на https://render.com
+2) Загрузите папку server в GitHub репозиторий (или подключите репозиторий).
+3) Render -> New + -> Blueprint / Web Service.
+   - Root Directory: server
+   - Build Command: npm install
+   - Start Command: npm start
+4) Дождитесь URL вида https://twchat-api-xxxx.onrender.com
+5) Откройте сайт с параметром API:
+   https://twchat.surge.sh/?api=https://twchat-api-xxxx.onrender.com
+
+После этого:
+- Все открывают twchat.surge.sh (с этим api параметром) и общаются реально.
+- Ничего скачивать не нужно.
+- Сообщения идут через ваш сервер, а не "ботом".
+
+Локальный запуск (только для вас):
+- Двойной клик по start-server.bat
+- или: npm install && npm start в папке server
