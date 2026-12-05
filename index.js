@@ -56,8 +56,13 @@ function canSeeChat(chat, login){
 function canPost(chat, login){
   if(!chat) return false;
   if(chat.type==='dm') return (chat.members||[]).includes(login);
-  if(chat.type==='group') return (chat.members||[]).includes(login) || chat.owner===login || (chat.admins||[]).includes(login) || chat.open !== false;
-  if(chat.type==='channel') return chat.owner===login || (chat.admins||[]).includes(login);
+  const isStaff = chat.owner===login || (chat.admins||[]).includes(login);
+  if(chat.type==='channel') return isStaff;
+  if(chat.type==='group') {
+    // Restricted by default: only owner/admins can post.
+    if (chat.restricted === false) return (chat.members||[]).includes(login) || isStaff;
+    return isStaff;
+  }
   return false;
 }
 
@@ -150,7 +155,7 @@ app.post('/communities/create', auth, (req,res)=>{
   if(!name || !username) return res.status(400).json({error:'bad'});
   const exists = Object.values(db.chats).some(c=> (c.type==='group'||c.type==='channel') && cleanLogin(c.username)===username);
   if(exists) return res.status(409).json({error:'exists'});
-  const chat = { id: uid(type), type, name, username, avatar:String(req.body.avatar||''), description:String(req.body.description||'').slice(0,500), owner:me, admins:[], members:[me], createdAt:now(), updatedAt:now() };
+  const chat = { id: uid(type), type, name, username, avatar:String(req.body.avatar||''), description:String(req.body.description||'').slice(0,500), owner:me, admins:[], members:[me], restricted: type==='group' ? true : undefined, createdAt:now(), updatedAt:now() };
   db.chats[chat.id]=chat; db.messages[chat.id]=[];
   saveDb();
   broadcast({ type:'chat_created', chat: publicChat(chat) });
