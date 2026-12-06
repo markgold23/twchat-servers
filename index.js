@@ -14,9 +14,17 @@ app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
 function loadDb() {
-  try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch { return { users: {}, chats: {}, messages: {} }; }
+  try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch { return { users: {}, chats: {}, messages: {}, support: { threads: {} } }; }
 }
 let db = loadDb();
+db.support = db.support && typeof db.support === 'object' ? db.support : { threads: {} };
+db.support.threads = db.support.threads && typeof db.support.threads === 'object' ? db.support.threads : {};
+// migrate old groups that were default restricted (should be writable by members)
+Object.values(db.chats || {}).forEach(function(c){
+  if (c && c.type === 'group' && c.restricted === true && !c.restrictedByOwner) {
+    c.restricted = false;
+  }
+});
 function saveDb() { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); }
 function now() { return Date.now(); }
 function cleanLogin(v){ return String(v||'').trim().toLowerCase().replace(/^@/,'').replace(/[^a-z0-9_]/g,''); }
@@ -31,17 +39,27 @@ async function twitchUserFromToken(token){
   return { login: cleanLogin(u.login), display_name: u.display_name || u.login, profile_image_url: u.profile_image_url || '' };
 }
 
-async function auth(req,res,next){
+async function getAuthUser(req){
+  const h = req.headers.authorization || '';
+  const token = h.startsWith('Bearer ') ? h.slice(7) : '';
+  if(!token) return null;
+  const user = await twitchUserFromToken(token);
+  db.users[user.login] = { ...(db.users[user.login]||{}), ...user, lastSeen: now() };
+  saveDb();
+  return user;
+}
+async function requireAuth(req,res){
   try{
-    const h = req.headers.authorization || '';
-    const token = h.startsWith('Bearer ') ? h.slice(7) : '';
-    if(!token) return res.status(401).json({error:'no_token'});
-    const user = await twitchUserFromToken(token);
-    db.users[user.login] = { ...(db.users[user.login]||{}), ...user, lastSeen: now() };
-    saveDb();
+    const user = await getAuthUser(req);
+    if(!user){ res.status(401).json({error:'no_token'}); return null; }
     req.user = user;
-    next();
-  }catch(e){ return res.status(401).json({error:'unauthorized'}); }
+    return user;
+  }catch(e){ res.status(401).json({error:'unauthorized'}); return null; }
+}
+async function auth(req,res,next){
+  const user = await requireAuth(req,res);
+  if(!user) return;
+  next();
 }
 
 function publicChat(chat, login){
@@ -57,7 +75,17 @@ function publicChat(chat, login){
     restricted: chat.restricted,
     createdAt:chat.createdAt||0, updatedAt:chat.updatedAt||0
   };
-  if (chat.type === 'dm') out.members = members;
+  if (chat.type === 'dm') {
+    out.members = members;
+    const me = cleanLogin(login || '');
+    const peer = members.find(function(m){ return cleanLogin(m) !== me; }) || members[0] || '';
+    const peerUser = db.users[cleanLogin(peer)] || {};
+    out.peerLogin = cleanLogin(peer);
+    out.username = out.username || cleanLogin(peer);
+    out.name = (out.name && String(out.name).toLowerCase() !== 'dm') ? out.name : (peerUser.display_name || cleanLogin(peer) || out.name);
+    out.avatar = (out.avatar && out.avatar !== 'twitch.svg') ? out.avatar : (peerUser.profile_image_url || out.avatar || '');
+    out.peer = { login: cleanLogin(peer), display_name: peerUser.display_name || cleanLogin(peer), profile_image_url: peerUser.profile_image_url || '' };
+  }
   return out;
 }
 function canSeeChat(chat, login){
@@ -70,11 +98,11 @@ function canPost(chat, login){
   if(!chat) return false;
   if(chat.type==='dm') return (chat.members||[]).includes(login);
   const isStaff = chat.owner===login || (chat.admins||[]).includes(login);
-  if(chat.type==='channel') return isStaff;
+  if(chat.type==='channel') return isStaff; // only admins/owner in channels
   if(chat.type==='group') {
-    // Restricted by default: only owner/admins can post.
-    if (chat.restricted === false) return (chat.members||[]).includes(login) || isStaff;
-    return isStaff;
+    // Groups: members can write by default; owner/admin can restrict.
+    if (chat.restricted === true) return isStaff;
+    return (chat.members||[]).includes(login) || isStaff;
   }
   return false;
 }
@@ -150,14 +178,22 @@ app.post('/dm/open', auth, (req,res)=>{
   if(!peer) return res.status(400).json({error:'bad_login'});
   if(peer===me) return res.status(400).json({error:'self'});
   let chat = Object.values(db.chats).find(c=>c.type==='dm' && c.members.includes(me) && c.members.includes(peer));
+  const peerUser = Object.assign({ login:peer, display_name:req.body.display_name||peer, profile_image_url:req.body.avatar||'' }, db.users[peer]||{});
+  if(req.body.display_name) peerUser.display_name = String(req.body.display_name).slice(0,60);
+  if(req.body.avatar) peerUser.profile_image_url = String(req.body.avatar).slice(0,500000);
+  db.users[peer] = peerUser;
   if(!chat){
-    const peerUser = db.users[peer] || { login:peer, display_name:req.body.display_name||peer, profile_image_url:req.body.avatar||'' };
-    chat = { id: uid('dm'), type:'dm', name:'DM', username:'', avatar:'', description:'', owner:'', admins:[], members:[me,peer].sort(), createdAt:now(), updatedAt:now() };
+    chat = { id: uid('dm'), type:'dm', name: peerUser.display_name || peer, username: peer, avatar: peerUser.profile_image_url || '', description:'', owner:'', admins:[], members:[me,peer].sort(), createdAt:now(), updatedAt:now() };
     db.chats[chat.id]=chat;
     db.messages[chat.id]=db.messages[chat.id]||[];
     saveDb();
+  } else {
+    chat.name = chat.name && String(chat.name).toLowerCase() !== 'dm' ? chat.name : (peerUser.display_name || peer);
+    chat.username = chat.username || peer;
+    chat.avatar = chat.avatar && chat.avatar !== 'twitch.svg' ? chat.avatar : (peerUser.profile_image_url || '');
+    saveDb();
   }
-  res.json({chat: publicChat(chat, me), messages: (db.messages[chat.id]||[]).slice(-100), peer: db.users[peer] || {login:peer, display_name:req.body.display_name||peer, profile_image_url:req.body.avatar||''} });
+  res.json({chat: publicChat(chat, me), messages: (db.messages[chat.id]||[]).slice(-100), peer: peerUser });
 });
 
 app.post('/communities/create', auth, (req,res)=>{
@@ -168,7 +204,7 @@ app.post('/communities/create', auth, (req,res)=>{
   if(!name || !username) return res.status(400).json({error:'bad'});
   const exists = Object.values(db.chats).some(c=> (c.type==='group'||c.type==='channel') && cleanLogin(c.username)===username);
   if(exists) return res.status(409).json({error:'exists'});
-  const chat = { id: uid(type), type, name, username, avatar:String(req.body.avatar||''), description:String(req.body.description||'').slice(0,500), owner:me, admins:[], members:[me], subscribers: type==='channel' ? [me] : [], restricted: type==='group' ? true : undefined, createdAt:now(), updatedAt:now() };
+  const chat = { id: uid(type), type, name, username, avatar:String(req.body.avatar||''), description:String(req.body.description||'').slice(0,500), owner:me, admins:[], members:[me], subscribers: type==='channel' ? [me] : [], restricted: type==='group' ? false : undefined, createdAt:now(), updatedAt:now() };
   db.chats[chat.id]=chat; db.messages[chat.id]=[];
   saveDb();
   broadcast({ type:'chat_created', chat: publicChat(chat, me) });
@@ -284,6 +320,171 @@ wss.on('connection', (ws)=>{
     }
   });
   ws.on('close', ()=> sockets.delete(ws));
+});
+
+function isStaffLogin(login){
+  const l = cleanLogin(login);
+  if (l === 'miseven15') return true;
+  // also allow admins from official channel record if any
+  const off = db.chats['community:official-twchats'];
+  if (off && Array.isArray(off.admins) && off.admins.map(cleanLogin).includes(l)) return true;
+  return false;
+}
+function publicSupportThread(t){
+  return {
+    id: t.id,
+    userLogin: t.userLogin || '',
+    userName: t.userName || t.userLogin || '',
+    userAvatar: t.userAvatar || '',
+    staffLogin: t.staffLogin || 'miseven15',
+    status: t.status || 'new',
+    messages: Array.isArray(t.messages) ? t.messages.slice(-200) : [],
+    reply: t.reply || '',
+    reason: t.reason || '',
+    unreadForUser: Number(t.unreadForUser||0),
+    unreadForStaff: Number(t.unreadForStaff||0),
+    ts: t.ts || now(),
+    updatedAt: t.updatedAt || t.ts || now()
+  };
+}
+function getOrCreateSupportThread(login, user){
+  const l = cleanLogin(login);
+  let t = db.support.threads[l];
+  if(!t){
+    t = {
+      id: uid('support'),
+      userLogin: l,
+      userName: (user && (user.display_name||user.name)) || l,
+      userAvatar: (user && (user.profile_image_url||user.avatar)) || '',
+      staffLogin: 'miseven15',
+      status: 'new',
+      messages: [],
+      reply: '',
+      reason: '',
+      unreadForUser: 0,
+      unreadForStaff: 0,
+      ts: now(),
+      updatedAt: now()
+    };
+    db.support.threads[l] = t;
+    saveDb();
+  } else {
+    // refresh profile
+    if (user) {
+      if (user.display_name) t.userName = user.display_name;
+      if (user.profile_image_url) t.userAvatar = user.profile_image_url;
+    }
+  }
+  return t;
+}
+
+app.get('/support', async (req,res) => {
+  const user = await requireAuth(req,res); if(!user) return;
+  const me = cleanLogin(user.login);
+  const staff = isStaffLogin(me);
+  if (staff) {
+    const threads = Object.values(db.support.threads).sort((a,b)=>(b.updatedAt||b.ts||0)-(a.updatedAt||a.ts||0)).map(publicSupportThread);
+    // mark nothing automatically; client manages
+    return res.json({ threads, staff:true });
+  }
+  const t = getOrCreateSupportThread(me, user);
+  // when user opens, unreadForUser cleared by client action via /support/read
+  res.json({ threads:[publicSupportThread(t)], staff:false });
+});
+
+app.post('/support/message', async (req,res) => {
+  const user = await requireAuth(req,res); if(!user) return;
+  const me = cleanLogin(user.login);
+  const staff = isStaffLogin(me);
+  const text = String(req.body.text||'').trim().slice(0,500);
+  const attachment = req.body.attachment && typeof req.body.attachment === 'object' ? req.body.attachment : null;
+  if(!text && !attachment) return res.status(400).json({error:'empty'});
+
+  let thread;
+  let from = 'user';
+  if (staff) {
+    const threadId = String(req.body.threadId||'');
+    thread = Object.values(db.support.threads).find(t=>t.id===threadId) || null;
+    if(!thread) return res.status(404).json({error:'thread not found'});
+    from = 'staff';
+  } else {
+    thread = getOrCreateSupportThread(me, user);
+    from = 'user';
+  }
+
+  const msg = { id: uid('sm'), from, text, ts: now() };
+  if (attachment && (attachment.data || attachment.url)) {
+    msg.attachment = {
+      kind: String(attachment.kind||'file'),
+      name: String(attachment.name||'file').slice(0,120),
+      type: String(attachment.type||''),
+      data: typeof attachment.data === 'string' ? attachment.data.slice(0, 500000) : '',
+      url: typeof attachment.url === 'string' ? attachment.url.slice(0, 2000) : ''
+    };
+  }
+  thread.messages = Array.isArray(thread.messages) ? thread.messages : [];
+  thread.messages.push(msg);
+  thread.status = 'pending';
+  thread.reply = '';
+  thread.reason = '';
+  thread.updatedAt = now();
+  if (from === 'user') thread.unreadForStaff = Number(thread.unreadForStaff||0) + 1;
+  else thread.unreadForUser = Number(thread.unreadForUser||0) + 1;
+  db.support.threads[cleanLogin(thread.userLogin)] = thread;
+  saveDb();
+
+  // notify connected staff/user via ws
+  wss.clients.forEach(ws => {
+    if (ws.readyState !== 1 || !ws.userLogin) return;
+    const l = cleanLogin(ws.userLogin);
+    if (l === cleanLogin(thread.userLogin) || isStaffLogin(l)) {
+      ws.send(JSON.stringify({ type:'support_update', thread: publicSupportThread(thread) }));
+    }
+  });
+
+  res.json({ ok:true, thread: publicSupportThread(thread) });
+});
+
+app.post('/support/status', async (req,res) => {
+  const user = await requireAuth(req,res); if(!user) return;
+  const me = cleanLogin(user.login);
+  if (!isStaffLogin(me)) return res.status(403).json({error:'forbidden'});
+  const threadId = String(req.body.threadId||'');
+  const thread = Object.values(db.support.threads).find(t=>t.id===threadId) || null;
+  if(!thread) return res.status(404).json({error:'thread not found'});
+  const status = String(req.body.status||'');
+  if (!['resolved','rejected','pending','new'].includes(status)) return res.status(400).json({error:'bad status'});
+  thread.status = status;
+  if (status === 'resolved') thread.reply = String(req.body.reply||'').slice(0,1000);
+  if (status === 'rejected') thread.reason = String(req.body.reason||'').slice(0,1000);
+  thread.updatedAt = now();
+  thread.unreadForUser = Number(thread.unreadForUser||0) + 1;
+  db.support.threads[cleanLogin(thread.userLogin)] = thread;
+  saveDb();
+  wss.clients.forEach(ws => {
+    if (ws.readyState !== 1 || !ws.userLogin) return;
+    const l = cleanLogin(ws.userLogin);
+    if (l === cleanLogin(thread.userLogin) || isStaffLogin(l)) {
+      ws.send(JSON.stringify({ type:'support_update', thread: publicSupportThread(thread) }));
+    }
+  });
+  res.json({ ok:true, thread: publicSupportThread(thread) });
+});
+
+app.post('/support/read', async (req,res) => {
+  const user = await requireAuth(req,res); if(!user) return;
+  const me = cleanLogin(user.login);
+  const staff = isStaffLogin(me);
+  const threadId = String(req.body.threadId||'');
+  const thread = Object.values(db.support.threads).find(t=>t.id===threadId) || (staff ? null : getOrCreateSupportThread(me, user));
+  if(!thread) return res.status(404).json({error:'thread not found'});
+  if (staff) thread.unreadForStaff = 0;
+  else if (cleanLogin(thread.userLogin) === me) thread.unreadForUser = 0;
+  else return res.status(403).json({error:'forbidden'});
+  thread.updatedAt = now();
+  db.support.threads[cleanLogin(thread.userLogin)] = thread;
+  saveDb();
+  res.json({ok:true});
 });
 
 // Ensure official channel exists
