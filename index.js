@@ -215,13 +215,32 @@ app.post('/messages/send', auth, (req,res)=>{
     kind:String(req.body.attachment.kind||'file').slice(0,20)
   } : null;
   if(!text && !attachment) return res.status(400).json({error:'empty'});
-  const msg = { id: uid('m'), chatId:chat.id, from:'user', authorLogin:me, authorName:req.user.display_name||me, authorAvatar:req.user.profile_image_url||'', text:text.slice(0,4000), ts:now(), attachment, replyTo:req.body.replyTo||null };
+  const msg = { id: uid('m'), chatId:chat.id, from:'user', authorLogin:me, authorName:req.user.display_name||me, authorAvatar:req.user.profile_image_url||'', text:text.slice(0,4000), ts:now(), attachment, replyTo:req.body.replyTo||null, reactions:{like:[],dislike:[]} };
   db.messages[chat.id]=db.messages[chat.id]||[];
   db.messages[chat.id].push(msg);
   if(db.messages[chat.id].length>500) db.messages[chat.id]=db.messages[chat.id].slice(-500);
   chat.updatedAt=now(); saveDb();
   broadcast({ type:'message', chatId:chat.id, message:msg });
   res.json({message:msg});
+});
+
+app.post('/messages/react', auth, (req,res)=>{
+  const me=req.user.login; const chat=db.chats[req.body.chatId];
+  if(!chat || !canSeeChat(chat, me)) return res.status(404).json({error:'not_found'});
+  const list = db.messages[chat.id] || [];
+  const msg = list.find(function(m){ return m && m.id === req.body.messageId; });
+  if(!msg) return res.status(404).json({error:'message_not_found'});
+  const kind = req.body.kind === 'dislike' ? 'dislike' : 'like';
+  msg.reactions = msg.reactions && typeof msg.reactions === 'object' ? msg.reactions : { like: [], dislike: [] };
+  msg.reactions.like = Array.isArray(msg.reactions.like) ? msg.reactions.like : [];
+  msg.reactions.dislike = Array.isArray(msg.reactions.dislike) ? msg.reactions.dislike : [];
+  const was = msg.reactions[kind].includes(me);
+  msg.reactions.like = msg.reactions.like.filter(function(x){ return x !== me; });
+  msg.reactions.dislike = msg.reactions.dislike.filter(function(x){ return x !== me; });
+  if(!was) msg.reactions[kind].push(me);
+  saveDb();
+  broadcast({ type:'message_reaction', chatId: chat.id, messageId: msg.id, reactions: msg.reactions });
+  res.json({ ok:true, reactions: msg.reactions });
 });
 
 app.get('/messages', auth, (req,res)=>{
