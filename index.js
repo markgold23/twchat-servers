@@ -44,8 +44,21 @@ async function auth(req,res,next){
   }catch(e){ return res.status(401).json({error:'unauthorized'}); }
 }
 
-function publicChat(chat){
-  return { id:chat.id, type:chat.type, name:chat.name, username:chat.username||'', avatar:chat.avatar||'', description:chat.description||'', owner:chat.owner||'', admins:chat.admins||[], members:chat.members||[], createdAt:chat.createdAt||0, updatedAt:chat.updatedAt||0 };
+function publicChat(chat, login){
+  const members = Array.isArray(chat.members) ? chat.members : [];
+  const subs = Array.isArray(chat.subscribers) ? chat.subscribers : (chat.type === 'channel' ? members : []);
+  const admins = Array.isArray(chat.admins) ? chat.admins : [];
+  const out = {
+    id:chat.id, type:chat.type, name:chat.name, username:chat.username||'', avatar:chat.avatar||'',
+    description:chat.description||'', owner:chat.owner||'', admins:admins, chatAdmins:admins,
+    members: members.length, subscribers: subs.length,
+    joined: !!(login && members.includes(login)),
+    subscribed: !!(login && subs.includes(login)),
+    restricted: chat.restricted,
+    createdAt:chat.createdAt||0, updatedAt:chat.updatedAt||0
+  };
+  if (chat.type === 'dm') out.members = members;
+  return out;
 }
 function canSeeChat(chat, login){
   if(!chat) return false;
@@ -76,9 +89,9 @@ app.get('/me', auth, (req,res)=> res.json({user:req.user}));
 
 app.get('/bootstrap', auth, (req,res)=>{
   const login = req.user.login;
-  const chats = Object.values(db.chats).filter(c => canSeeChat(c, login)).map(publicChat);
+  const chats = Object.values(db.chats).filter(c => canSeeChat(c, login)).map(c => publicChat(c, login));
   // include dm chats where member
-  const dmChats = Object.values(db.chats).filter(c => c.type==='dm' && (c.members||[]).includes(login)).map(publicChat);
+  const dmChats = Object.values(db.chats).filter(c => c.type==='dm' && (c.members||[]).includes(login)).map(c => publicChat(c, login));
   const all = {};
   [...chats, ...dmChats].forEach(c=>{ all[c.id]=c; });
   // last messages for member chats
@@ -127,7 +140,7 @@ app.get('/communities/search', auth, (req,res)=>{
     if(!q) return true;
     const hay = [c.name,c.username,c.owner,c.description].map(v=>String(v||'').toLowerCase()).join(' ');
     return hay.includes(q);
-  }).map(publicChat).slice(0,50);
+  }).map(c => publicChat(c, req.user.login)).slice(0,50);
   res.json({items});
 });
 
@@ -144,7 +157,7 @@ app.post('/dm/open', auth, (req,res)=>{
     db.messages[chat.id]=db.messages[chat.id]||[];
     saveDb();
   }
-  res.json({chat: publicChat(chat), messages: (db.messages[chat.id]||[]).slice(-100), peer: db.users[peer] || {login:peer, display_name:req.body.display_name||peer, profile_image_url:req.body.avatar||''} });
+  res.json({chat: publicChat(chat, me), messages: (db.messages[chat.id]||[]).slice(-100), peer: db.users[peer] || {login:peer, display_name:req.body.display_name||peer, profile_image_url:req.body.avatar||''} });
 });
 
 app.post('/communities/create', auth, (req,res)=>{
@@ -155,11 +168,11 @@ app.post('/communities/create', auth, (req,res)=>{
   if(!name || !username) return res.status(400).json({error:'bad'});
   const exists = Object.values(db.chats).some(c=> (c.type==='group'||c.type==='channel') && cleanLogin(c.username)===username);
   if(exists) return res.status(409).json({error:'exists'});
-  const chat = { id: uid(type), type, name, username, avatar:String(req.body.avatar||''), description:String(req.body.description||'').slice(0,500), owner:me, admins:[], members:[me], restricted: type==='group' ? true : undefined, createdAt:now(), updatedAt:now() };
+  const chat = { id: uid(type), type, name, username, avatar:String(req.body.avatar||''), description:String(req.body.description||'').slice(0,500), owner:me, admins:[], members:[me], subscribers: type==='channel' ? [me] : [], restricted: type==='group' ? true : undefined, createdAt:now(), updatedAt:now() };
   db.chats[chat.id]=chat; db.messages[chat.id]=[];
   saveDb();
-  broadcast({ type:'chat_created', chat: publicChat(chat) });
-  res.json({chat: publicChat(chat)});
+  broadcast({ type:'chat_created', chat: publicChat(chat, me) });
+  res.json({chat: publicChat(chat, me)});
 });
 
 app.post('/communities/join', auth, (req,res)=>{
@@ -167,7 +180,28 @@ app.post('/communities/join', auth, (req,res)=>{
   if(!chat || (chat.type!=='group'&&chat.type!=='channel')) return res.status(404).json({error:'not_found'});
   chat.members = Array.from(new Set([...(chat.members||[]), me]));
   chat.updatedAt=now(); saveDb();
-  res.json({chat: publicChat(chat), messages:(db.messages[chat.id]||[]).slice(-100)});
+  res.json({chat: publicChat(chat, me), messages:(db.messages[chat.id]||[]).slice(-100)});
+});
+
+app.post('/communities/subscribe', auth, (req,res)=>{
+  const me = req.user.login;
+  const chat = db.chats[req.body.chatId];
+  if(!chat || (chat.type!=='group' && chat.type!=='channel')) return res.status(404).json({error:'not_found'});
+  const join = req.body.join !== false;
+  const listName = chat.type === 'channel' ? 'subscribers' : 'members';
+  chat[listName] = Array.isArray(chat[listName]) ? chat[listName] : [];
+  if(join){
+    chat[listName] = Array.from(new Set([...chat[listName], me]));
+    if(chat.type==='channel') chat.members = Array.isArray(chat.members) ? Array.from(new Set([...chat.members, me])) : chat.members;
+  } else {
+    chat[listName] = chat[listName].filter(function(x){ return x !== me; });
+    if(chat.type==='channel' && Array.isArray(chat.members)) chat.members = chat.members.filter(function(x){ return x !== me; });
+  }
+  chat.updatedAt = now();
+  saveDb();
+  const pub = publicChat(chat, me);
+  broadcast({ type:'chat_updated', chat: pub });
+  res.json({ chat: pub });
 });
 
 app.post('/messages/send', auth, (req,res)=>{
@@ -238,7 +272,7 @@ wss.on('connection', (ws)=>{
   const id='community:official-twchats';
   const existing = Object.values(db.chats).find(c=>c.id===id || (c.type==='channel' && cleanLogin(c.username)==='twchats'));
   if(!existing){
-    db.chats[id]={ id, type:'channel', name:'TwChats', username:'twchats', avatar:'twchat.png', description:'Официальный канал TwChats. Новости и общение сообщества.', owner:'miseven15', admins:[], members:['miseven15'], createdAt:now(), updatedAt:now() };
+    db.chats[id]={ id, type:'channel', name:'TwChats', username:'twchats', avatar:'twchat.png', description:'Официальный канал TwChats. Новости и общение сообщества.', owner:'miseven15', admins:[], members:['miseven15'], subscribers:['miseven15'], createdAt:now(), updatedAt:now() };
     db.messages[id]=db.messages[id]||[];
     saveDb();
   }
