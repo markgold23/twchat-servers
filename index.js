@@ -107,7 +107,40 @@ function canPost(chat, login){
   return false;
 }
 
+const onlineUsers = new Map(); // login -> connection count
+function markOnline(login, delta){
+  const l = cleanLogin(login); if(!l) return;
+  const n = Math.max(0, (onlineUsers.get(l)||0) + delta);
+  if (n===0) onlineUsers.delete(l); else onlineUsers.set(l,n);
+}
+function isOnline(login){ return (onlineUsers.get(cleanLogin(login))||0) > 0; }
+
 app.get('/health', (req,res)=> res.json({ok:true, service:'twchat-api'}));
+
+app.post('/presence/ping', async (req,res)=>{
+  const user = await requireAuth(req,res); if(!user) return;
+  const login = cleanLogin(user.login);
+  const hide = req.body && typeof req.body.hideLastSeen === 'boolean' ? !!req.body.hideLastSeen : undefined;
+  const prev = db.users[login] || {};
+  db.users[login] = { ...prev, ...user, login, lastSeen: now(), hideLastSeen: hide === undefined ? !!prev.hideLastSeen : hide };
+  saveDb();
+  res.json({ ok:true, login, lastSeen: db.users[login].lastSeen, online:true, hideLastSeen: !!db.users[login].hideLastSeen });
+});
+
+app.get('/presence', async (req,res)=>{
+  const user = await requireAuth(req,res); if(!user) return;
+  const login = cleanLogin(req.query.login || '');
+  if(!login) return res.status(400).json({error:'login_required'});
+  const u = db.users[login] || { login };
+  res.json({
+    login,
+    display_name: u.display_name || login,
+    profile_image_url: u.profile_image_url || '',
+    online: isOnline(login),
+    lastSeen: Number(u.lastSeen || 0) || 0,
+    hideLastSeen: !!u.hideLastSeen
+  });
+});
 
 app.get('/', (req,res)=> {
   res.type('html').send('<!doctype html><html><head><meta charset="utf-8"><title>TwChat API</title></head><body style="font-family:Arial;background:#0f0f12;color:#fff;padding:24px"><h2>TwChat API работает</h2><p>Это сервер (backend), а не сам сайт чата.</p><p>Сайт: <a href="https://twchat.surge.sh/" style="color:#b48cff">https://twchat.surge.sh/</a></p><p>Подключить сайт к этому серверу: <code>https://twchat.surge.sh/?api=' + req.protocol + '://' + req.get('host') + '</code></p><p>Проверка: <a href="/health" style="color:#b48cff">/health</a></p></body></html>');
@@ -250,8 +283,20 @@ app.post('/messages/send', auth, (req,res)=>{
     url:String(req.body.attachment.url||'').slice(0,500000),
     kind:String(req.body.attachment.kind||'file').slice(0,20)
   } : null;
-  if(!text && !attachment) return res.status(400).json({error:'empty'});
-  const msg = { id: uid('m'), chatId:chat.id, from:'user', authorLogin:me, authorName:req.user.display_name||me, authorAvatar:req.user.profile_image_url||'', text:text.slice(0,4000), ts:now(), attachment, replyTo:req.body.replyTo||null, reactions:{like:[],dislike:[]} };
+  const poll = req.body.poll && typeof req.body.poll==='object' ? {
+    title: String(req.body.poll.title||'').slice(0,120),
+    options: (Array.isArray(req.body.poll.options)?req.body.poll.options:[]).slice(0,8).map(function(o){ return String(o||'').slice(0,200); }),
+    cover: String(req.body.poll.cover||'').slice(0,300000),
+    revote: req.body.poll.revote !== false,
+    multi: !!req.body.poll.multi,
+    votes: (req.body.poll.votes && typeof req.body.poll.votes==='object') ? req.body.poll.votes : {},
+    createdBy: me
+  } : null;
+  if(!text && !attachment && !poll) return res.status(400).json({error:'empty'});
+  const msg = { id: uid('m'), chatId:chat.id, from:'user', authorLogin:me, authorName:req.user.display_name||me, authorAvatar:req.user.profile_image_url||'', text:text.slice(0,4000), ts:now(), attachment, replyTo:req.body.replyTo||null, reactions:{like:[],dislike:[]}, poll: poll };
+
+  if (poll && Array.isArray(poll.options) && poll.options.length < 2) return res.status(400).json({error:'poll_options'});
+  if (poll && !poll.title) return res.status(400).json({error:'poll_title'});
   db.messages[chat.id]=db.messages[chat.id]||[];
   db.messages[chat.id].push(msg);
   if(db.messages[chat.id].length>500) db.messages[chat.id]=db.messages[chat.id].slice(-500);
@@ -277,6 +322,31 @@ app.post('/messages/react', auth, (req,res)=>{
   saveDb();
   broadcast({ type:'message_reaction', chatId: chat.id, messageId: msg.id, reactions: msg.reactions });
   res.json({ ok:true, reactions: msg.reactions });
+});
+app.post('/messages/poll/vote', auth, (req,res)=>{
+  const me=req.user.login; const chat=db.chats[req.body.chatId];
+  if(!chat || !canSeeChat(chat, me)) return res.status(404).json({error:'not_found'});
+  const list = db.messages[chat.id] || [];
+  const msg = list.find(function(m){ return m && m.id === req.body.messageId; });
+  if(!msg || !msg.poll) return res.status(404).json({error:'poll_not_found'});
+  const idx = Number(req.body.optionIndex);
+  if(!Number.isInteger(idx) || idx < 0) return res.status(400).json({error:'bad_option'});
+  const poll = msg.poll;
+  poll.votes = poll.votes && typeof poll.votes === 'object' ? poll.votes : {};
+  const cur = Array.isArray(poll.votes[me]) ? poll.votes[me].slice() : [];
+  if (poll.revote === false && cur.length) return res.status(403).json({error:'revote_disabled'});
+  if (poll.multi) {
+    const i = cur.indexOf(idx);
+    if (i === -1) cur.push(idx); else cur.splice(i,1);
+  } else {
+    if (cur.length === 1 && cur[0] === idx) { if (poll.revote !== false) cur.length = 0; }
+    else cur.splice(0, cur.length, idx);
+  }
+  poll.votes[me] = cur;
+  msg.poll = poll;
+  saveDb();
+  broadcast({ type:'message_reaction', chatId:chat.id, messageId:msg.id, reactions: msg.reactions || {like:[],dislike:[]} });
+  res.json({ ok:true, poll: poll });
 });
 
 app.get('/messages', auth, (req,res)=>{
@@ -487,15 +557,20 @@ app.post('/support/read', async (req,res) => {
   res.json({ok:true});
 });
 
-// Ensure official channel exists
-(function ensureOfficial(){
-  const id='community:official-twchats';
-  const existing = Object.values(db.chats).find(c=>c.id===id || (c.type==='channel' && cleanLogin(c.username)==='twchats'));
-  if(!existing){
-    db.chats[id]={ id, type:'channel', name:'TwChats', username:'twchats', avatar:'twchat.png', description:'Официальный канал TwChats. Новости и общение сообщества.', owner:'miseven15', admins:[], members:['miseven15'], subscribers:['miseven15'], createdAt:now(), updatedAt:now() };
-    db.messages[id]=db.messages[id]||[];
-    saveDb();
+// Official TwChats channel intentionally not auto-created (removed by request).
+// Also purge any existing official twchats channel records.
+(function purgeOfficial(){
+  let changed=false;
+  for (const [id,c] of Object.entries(db.chats||{})) {
+    const uname = cleanLogin(c && (c.username||c.login||''));
+    const name = String(c && c.name || '').trim().toLowerCase();
+    if (id==='community:official-twchats' || (c && c.type==='channel' && (uname==='twchats' || name==='twchats' || name==='twchats official'))) {
+      delete db.chats[id];
+      delete db.messages[id];
+      changed=true;
+    }
   }
+  if (changed) saveDb();
 })();
 
 server.listen(PORT, ()=> console.log('TwChat server listening on '+PORT));
