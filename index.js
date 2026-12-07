@@ -115,7 +115,8 @@ function markOnline(login, delta){
 }
 function isOnline(login){ return (onlineUsers.get(cleanLogin(login))||0) > 0; }
 
-app.get('/health', (req,res)=> res.json({ok:true, service:'twchat-api'}));
+app.get('/health', (req,res)=> res.json({ok:true, service:'twchat-api', version:'1.9.11-server'}));
+app.get('/version', (req,res)=> res.json({ok:true, service:'twchat-api', version:'1.9.11-server'}));
 
 app.post('/presence/ping', async (req,res)=>{
   const user = await requireAuth(req,res); if(!user) return;
@@ -345,8 +346,8 @@ app.post('/messages/poll/vote', auth, (req,res)=>{
   poll.votes[me] = cur;
   msg.poll = poll;
   saveDb();
-  broadcast({ type:'message_reaction', chatId:chat.id, messageId:msg.id, reactions: msg.reactions || {like:[],dislike:[]} });
-  res.json({ ok:true, poll: poll });
+  broadcast({ type:'poll_vote', chatId:chat.id, messageId:msg.id, poll: publicPollForClient(poll) });
+  res.json({ ok:true, poll: publicPollForClient(poll) });
 });
 
 app.get('/messages', auth, (req,res)=>{
@@ -384,14 +385,22 @@ wss.on('connection', (ws)=>{
       try{
         const user = await twitchUserFromToken(String(data.token||''));
         db.users[user.login] = { ...(db.users[user.login]||{}), ...user, lastSeen: now() }; saveDb();
+        const prev = sockets.get(ws);
+        if (prev && prev.login) markOnline(prev.login, -1);
+        markOnline(user.login, 1);
         sockets.set(ws,{login:user.login});
+        ws.userLogin = user.login;
         wsSend(ws,{type:'auth_ok', user});
       }catch{ wsSend(ws,{type:'auth_error'}); }
     }
   });
-  ws.on('close', ()=> sockets.delete(ws));
+  ws.on('close', ()=> { const meta=sockets.get(ws); if(meta && meta.login) markOnline(meta.login, -1); sockets.delete(ws); });
 });
 
+function publicPollForClient(poll){
+  if(!poll) return poll;
+  return { title:poll.title, options:poll.options, cover:poll.cover, revote:poll.revote, multi:poll.multi, votes:poll.votes || {}, createdBy:poll.createdBy || '', totalVotes: Object.keys(poll.votes||{}).reduce(function(n,k){ return n + (Array.isArray(poll.votes[k])?poll.votes[k].length:0); },0) };
+}
 function isStaffLogin(login){
   const l = cleanLogin(login);
   if (l === 'miseven15') return true;
@@ -504,13 +513,13 @@ app.post('/support/message', async (req,res) => {
   saveDb();
 
   // notify connected staff/user via ws
-  wss.clients.forEach(ws => {
-    if (ws.readyState !== 1 || !ws.userLogin) return;
-    const l = cleanLogin(ws.userLogin);
+  for (const [ws, meta] of sockets.entries()) {
+    if (ws.readyState !== 1) continue;
+    const l = cleanLogin(meta.login || '');
     if (l === cleanLogin(thread.userLogin) || isStaffLogin(l)) {
-      ws.send(JSON.stringify({ type:'support_update', thread: publicSupportThread(thread) }));
+      wsSend(ws, { type:'support_update', thread: publicSupportThread(thread) });
     }
-  });
+  }
 
   res.json({ ok:true, thread: publicSupportThread(thread) });
 });
@@ -531,13 +540,13 @@ app.post('/support/status', async (req,res) => {
   thread.unreadForUser = Number(thread.unreadForUser||0) + 1;
   db.support.threads[cleanLogin(thread.userLogin)] = thread;
   saveDb();
-  wss.clients.forEach(ws => {
-    if (ws.readyState !== 1 || !ws.userLogin) return;
-    const l = cleanLogin(ws.userLogin);
+  for (const [ws, meta] of sockets.entries()) {
+    if (ws.readyState !== 1) continue;
+    const l = cleanLogin(meta.login || '');
     if (l === cleanLogin(thread.userLogin) || isStaffLogin(l)) {
-      ws.send(JSON.stringify({ type:'support_update', thread: publicSupportThread(thread) }));
+      wsSend(ws, { type:'support_update', thread: publicSupportThread(thread) });
     }
-  });
+  }
   res.json({ ok:true, thread: publicSupportThread(thread) });
 });
 
