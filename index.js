@@ -132,6 +132,7 @@ app.get('/presence', async (req,res)=>{
   const user = await requireAuth(req,res); if(!user) return;
   const login = cleanLogin(req.query.login || '');
   if(!login) return res.status(400).json({error:'login_required'});
+  const exists = !!db.users[login];
   const u = db.users[login] || { login };
   res.json({
     login,
@@ -139,7 +140,8 @@ app.get('/presence', async (req,res)=>{
     profile_image_url: u.profile_image_url || '',
     online: isOnline(login),
     lastSeen: Number(u.lastSeen || 0) || 0,
-    hideLastSeen: !!u.hideLastSeen
+    hideLastSeen: !!u.hideLastSeen,
+    registered: exists
   });
 });
 
