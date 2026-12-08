@@ -294,7 +294,7 @@ app.post('/messages/send', auth, (req,res)=>{
     createdBy: me
   } : null;
   if(!text && !attachment && !poll) return res.status(400).json({error:'empty'});
-  const msg = { id: uid('m'), chatId:chat.id, from:'user', authorLogin:me, authorName:req.user.display_name||me, authorAvatar:req.user.profile_image_url||'', text:text.slice(0,4000), ts:now(), attachment, replyTo:req.body.replyTo||null, reactions:{like:[],dislike:[]}, poll: poll };
+  const msg = { id: uid('m'), chatId:chat.id, from:'user', authorLogin:me, authorName:req.user.display_name||me, authorAvatar:req.user.profile_image_url||'', text:text.slice(0,4000), ts:now(), attachment, replyTo:req.body.replyTo||null, reactions:{like:[],dislike:[]}, views:[cleanLogin(me)], poll: poll };
 
   if (poll && Array.isArray(poll.options) && poll.options.length < 2) return res.status(400).json({error:'poll_options'});
   if (poll && !poll.title) return res.status(400).json({error:'poll_title'});
@@ -323,6 +323,28 @@ app.post('/messages/react', auth, (req,res)=>{
   saveDb();
   broadcast({ type:'message_reaction', chatId: chat.id, messageId: msg.id, reactions: msg.reactions });
   res.json({ ok:true, reactions: msg.reactions });
+});
+
+app.post('/messages/view', auth, (req,res)=>{
+  const me=cleanLogin(req.user.login); const chat=db.chats[req.body.chatId];
+  if(!chat || !canSeeChat(chat, me)) return res.status(404).json({error:'not_found'});
+  const ids = Array.isArray(req.body.messageIds) ? req.body.messageIds.slice(0,200) : (req.body.messageId ? [req.body.messageId] : []);
+  const list = db.messages[chat.id] || [];
+  const changed = [];
+  ids.forEach(function(id){
+    const msg = list.find(function(m){ return m && m.id === id; });
+    if(!msg) return;
+    msg.views = Array.isArray(msg.views) ? msg.views.map(cleanLogin).filter(Boolean) : [];
+    if (!msg.views.includes(me)) {
+      msg.views.push(me);
+      changed.push({ id: msg.id, views: msg.views, viewsCount: msg.views.length });
+    }
+  });
+  if (changed.length) {
+    saveDb();
+    broadcast({ type:'message_views', chatId: chat.id, items: changed });
+  }
+  res.json({ ok:true, changed });
 });
 app.post('/messages/poll/vote', auth, (req,res)=>{
   const me=req.user.login; const chat=db.chats[req.body.chatId];
@@ -532,7 +554,7 @@ app.post('/support/status', async (req,res) => {
   const thread = Object.values(db.support.threads).find(t=>t.id===threadId) || null;
   if(!thread) return res.status(404).json({error:'thread not found'});
   const status = String(req.body.status||'');
-  if (!['resolved','rejected','pending','new'].includes(status)) return res.status(400).json({error:'bad status'});
+  if (!['resolved','rejected','pending','new','review'].includes(status)) return res.status(400).json({error:'bad status'});
   thread.status = status;
   if (status === 'resolved') thread.reply = String(req.body.reply||'').slice(0,1000);
   if (status === 'rejected') thread.reason = String(req.body.reason||'').slice(0,1000);
